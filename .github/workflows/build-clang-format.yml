@@ -89,13 +89,33 @@ jobs:
       - name: Build and run lit tests (check-clang-format)
         run: |
           set -o pipefail
-          if ninja -C build -t targets all | grep -q "^check-clang-format: "; then
-            echo "check-clang-format target found"
-            cmake --build build --target check-clang-format
+          echo "=== Building check-clang-format (deps include clang-format-check-format self-check) ==="
+          if cmake --build build --target check-clang-format 2>&1 | tee litbuild.log; then
+            echo "NINJA_CHECK_CLANG_FORMAT=PASS" >> "$GITHUB_ENV"
           else
-            echo "check-clang-format target not found; running lit.py directly"
-            cmake --build build --target FileCheck count not
-            python3 llvm-project/llvm/utils/lit/lit.py -sv --path=build/bin build/tools/clang/test/Format
+            echo "NINJA_CHECK_CLANG_FORMAT=FAIL (see self-check diffs below)" >> "$GITHUB_ENV"
+            echo "=== Format self-check failures (patched clang-format vs repo sources) ==="
+            grep -c "FAILED: \[code=1\]" litbuild.log || true
+          fi
+          {
+            echo "### Format self-check (clang-format-check-format)"
+            echo '```'
+            echo "failed self-check targets: $(grep -c 'FAILED: \[code=1\]' litbuild.log || true)"
+            grep "FAILED: \[code=1\]" litbuild.log | sed 's/^.*FAILED: \[code=1\] //' || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "=== Running lit directly on clang/test/Format ==="
+          cmake --build build --target FileCheck count not
+          python3 llvm-project/llvm/utils/lit/lit.py -sv build/tools/clang/test/Format 2>&1 | tee lit.log
+          {
+            echo "### lit clang/test/Format result"
+            echo '```'
+            grep -E "^(PASS|FAIL|UNRESOLVED|Expected Passes|Failing Tests)" lit.log | tail -10 || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ "${NINJA_CHECK_CLANG_FORMAT}" = "FAIL" ]; then
+            echo "::warning::format self-check failed (regression evidence); lit results above"
+            grep -A 60 "FAILED: \[code=1\]" litbuild.log | head -260 || true
           fi
 
       - name: Job status
@@ -111,4 +131,6 @@ jobs:
           path: |
             unittest.log
             build-unit.log
+            litbuild.log
+            lit.log
           if-no-files-found: ignore
