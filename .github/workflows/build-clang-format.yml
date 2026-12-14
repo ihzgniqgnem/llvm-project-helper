@@ -89,12 +89,13 @@ jobs:
       - name: Build and run lit tests (check-clang-format)
         run: |
           set -o pipefail
-          if cmake --build build --target help 2>/dev/null | grep -q "^check-clang-format:"; then
+          if ninja -C build -t targets all | grep -q "^check-clang-format: "; then
+            echo "check-clang-format target found"
             cmake --build build --target check-clang-format
           else
-            echo "check-clang-format target not found, falling back to llvm-lit"
-            cmake --build build --target llvm-lit FileCheck count not
-            ./build/bin/llvm-lit -v build/tools/clang/test/Format
+            echo "check-clang-format target not found; running lit.py directly"
+            cmake --build build --target FileCheck count not
+            python3 llvm-project/llvm/utils/lit/lit.py -sv --path=build/bin build/tools/clang/test/Format
           fi
 
       - name: Job status
