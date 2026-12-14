@@ -1,0 +1,198 @@
+From e70392857457eeff537d5850cd1ad837af43688b Mon Sep 17 00:00:00 2001
+From: ihzgniqgnem <mengqz11@163.com>
+Date: Mon, 14 Dec 2026 02:39:12 +0800
+Subject: [PATCH] [clang-format] Parse lambdas as primary expressions
+
+A lambda with a trailing return type is currently parsed as a binary expression at comma precedence. If an enclosing assignment or conditional expression stops at the lambda arrow, the remaining return type and body are parsed outside that expression, so conditional fake parentheses are not formed correctly and the result depends on the lambda's position.
+
+Consume the entire lambda as a primary expression in the expression parser. The body is already represented by child lines, so this only skips over the body braces and leaves the outer parser at the token after the lambda. This hides the internal arrow and trailing return type from enclosing expressions.
+
+Track the current line start column in LineState so that a wrapped trailing return arrow is still indented relative to the start of its line instead of fake parentheses opened by an enclosing expression.
+
+Update the Concepts test now that the lambda's fake parenthesis starts at the lambda introducer, and add regression coverage for trailing-return lambdas in conditional expressions.
+---
+ clang/lib/Format/ContinuationIndenter.cpp |  9 ++++-
+ clang/lib/Format/ContinuationIndenter.h   |  5 +++
+ clang/lib/Format/TokenAnnotator.cpp       | 29 +++++++++++++++
+ clang/unittests/Format/FormatTest.cpp     | 45 +++++++++++++++++++++--
+ 4 files changed, 84 insertions(+), 4 deletions(-)
+
+diff --git a/clang/lib/Format/ContinuationIndenter.cpp b/clang/lib/Format/ContinuationIndenter.cpp
+index 2f96ad063..83baf4917 100644
+--- a/clang/lib/Format/ContinuationIndenter.cpp
++++ b/clang/lib/Format/ContinuationIndenter.cpp
+@@ -342,6 +342,7 @@ LineState ContinuationIndenter::getInitialState(unsigned FirstIndent,
+        Line->Type == LT_ImportStatement)) {
+     State.Column = 0;
+   }
++  State.CurrentLineStartColumn = State.Column;
+   State.Line = Line;
+   State.NextToken = Line->First;
+   State.Stack.push_back(ParenState(/*Tok=*/nullptr, FirstIndent, FirstIndent,
+@@ -1179,6 +1180,7 @@ unsigned ContinuationIndenter::addTokenOnNewLine(LineState &State,
+ 
+   const auto [TotalColumn, IndentedFromColumn] = getNewLineColumn(State);
+   State.Column = TotalColumn;
++  State.CurrentLineStartColumn = TotalColumn;
+ 
+   // Add Penalty proportional to amount of whitespace away from FirstColumn
+   // This tends to penalize several lines that are far-right indented,
+@@ -1548,7 +1550,12 @@ ContinuationIndenter::getNewLineColumn(const LineState &State) {
+       Previous.isOneOf(tok::kw_noexcept, tok::kw_mutable, tok::kw_constexpr,
+                        tok::kw_consteval, tok::kw_static,
+                        TT_AttributeRSquare)) {
+-    return ContinuationIndent;
++    // A wrapped trailing return type is indented relative to the start of the
++    // line, not relative to fake parentheses opened by an enclosing
++    // expression.
++    return IndentationAndAlignment(
++        State.CurrentLineStartColumn + Style.ContinuationIndentWidth,
++        State.CurrentLineStartColumn);
+   }
+   if ((Current.isOneOf(tok::r_brace, tok::r_square) ||
+        (Current.is(tok::greater) && (Style.isProto() || Style.isTableGen()))) &&
+diff --git a/clang/lib/Format/ContinuationIndenter.h b/clang/lib/Format/ContinuationIndenter.h
+index ed3475915..cbd3486d8 100644
+--- a/clang/lib/Format/ContinuationIndenter.h
++++ b/clang/lib/Format/ContinuationIndenter.h
+@@ -496,6 +496,9 @@ struct LineState {
+   /// The indent of the first token.
+   unsigned FirstIndent;
+ 
++  /// The column at which the current line started.
++  unsigned CurrentLineStartColumn;
++
+   /// The line that is being formatted.
+   ///
+   /// Does not need to be considered for memoization because it doesn't change.
+@@ -515,6 +518,8 @@ struct LineState {
+       return LowestLevelOnLine < Other.LowestLevelOnLine;
+     if (StartOfStringLiteral != Other.StartOfStringLiteral)
+       return StartOfStringLiteral < Other.StartOfStringLiteral;
++    if (CurrentLineStartColumn != Other.CurrentLineStartColumn)
++      return CurrentLineStartColumn < Other.CurrentLineStartColumn;
+     if (IgnoreStackForComparison || Other.IgnoreStackForComparison)
+       return false;
+     return Stack < Other.Stack;
+diff --git a/clang/lib/Format/TokenAnnotator.cpp b/clang/lib/Format/TokenAnnotator.cpp
+index 3241ad59a..823eca2a7 100644
+--- a/clang/lib/Format/TokenAnnotator.cpp
++++ b/clang/lib/Format/TokenAnnotator.cpp
+@@ -3362,6 +3362,12 @@ public:
+         break;
+       }
+ 
++      // Consume a lambda expression as a single primary expression. Its body
++      // is already represented by child lines, so only the body braces need to
++      // be skipped here.
++      if (Current->is(TT_LambdaLSquare) && parseLambdaExpression())
++        continue;
++
+       // Consume scopes: (), [], <> and {}
+       // In addition to that we handle require clauses as scope, so that the
+       // constraints in that are correctly indented.
+@@ -3508,6 +3514,29 @@ private:
+     }
+   }
+ 
++  /// Consume a lambda expression starting at Current as a single primary
++  /// expression. The expression parser must not look at the lambda's internal
++  /// arrow or trailing return type. The body is represented by child lines
++  /// already, so we only skip over the body braces.
++  bool parseLambdaExpression() {
++    assert(Current && Current->is(TT_LambdaLSquare));
++    const FormatToken *Tok = Current;
++    while (Tok) {
++      if (Tok->is(TT_LambdaLBrace)) {
++        if (!Tok->MatchingParen)
++          return false;
++        Current = Tok->MatchingParen;
++        next();
++        return true;
++      }
++      if (Tok->opensScope() && Tok->MatchingParen)
++        Tok = Tok->MatchingParen->Next;
++      else
++        Tok = Tok->Next;
++    }
++    return false;
++  }
++
+   void parseConditionalExpr() {
+     while (Current && Current->isTrailingComment())
+       next();
+diff --git a/clang/unittests/Format/FormatTest.cpp b/clang/unittests/Format/FormatTest.cpp
+index be4936e9a..cf98d77bd 100644
+--- a/clang/unittests/Format/FormatTest.cpp
++++ b/clang/unittests/Format/FormatTest.cpp
+@@ -24210,12 +24210,10 @@ TEST_F(FormatTest, Concepts) {
+       "concept C = []() { return true; }() && requires(T t) { t.bar(); } &&\n"
+       "            sizeof(T) <= 8;");
+ 
+-  // FIXME: This is misformatted because the fake l paren starts at bool, not at
+-  // the lambda l square.
+   verifyFormat("template <typename T>\n"
+                "concept C = [] -> bool { return true; }() && requires(T t) { "
+                "t.bar(); } &&\n"
+-               "                      sizeof(T) <= 8;");
++               "            sizeof(T) <= 8;");
+ 
+   verifyFormat(
+       "template <typename T>\n"
+@@ -25619,6 +25617,31 @@ TEST_F(FormatTest, MultilineLambdaInConditional) {
+                "    }();",
+                Style);
+ 
++  // A lambda with a trailing return type is a primary expression and must not
++  // be split at its arrow by the surrounding conditional expression.
++  verifyFormat("auto aLengthyIdentifier = oneExpressionSoThatWeBreak\n"
++               "                              ? []() -> int {\n"
++               "                                  ;\n"
++               "                                  return 5;\n"
++               "                                }()\n"
++               "                              : 2;",
++               Style);
++  verifyFormat("auto aLengthyIdentifier = oneExpressionSoThatWeBreak\n"
++               "                              ? 2\n"
++               "                              : []() -> int {\n"
++               "                                  ;\n"
++               "                                  return 5;\n"
++               "                                }();",
++               Style);
++  verifyFormat("auto aLengthyIdentifier =\n"
++               "    []() -> int {\n"
++               "      ;\n"
++               "      return 5;\n"
++               "    }()\n"
++               "        ? oneExpressionSoThatWeBreak\n"
++               "        : 2;",
++               Style);
++
+   Style = getLLVMStyleWithColumns(40);
+   verifyFormat("auto aLengthyIdentifier =\n"
+                "    oneExpressionSoThatWeBreak ? []() {\n"
+@@ -25635,6 +25658,22 @@ TEST_F(FormatTest, MultilineLambdaInConditional) {
+                "            return 5;\n"
+                "          };",
+                Style);
++  verifyFormat("auto aLengthyIdentifier =\n"
++               "    oneExpressionSoThatWeBreak\n"
++               "        ? []() -> int {\n"
++               "            ;\n"
++               "            return 5;\n"
++               "          }()\n"
++               "        : 2;",
++               Style);
++  verifyFormat("auto aLengthyIdentifier =\n"
++               "    oneExpressionSoThatWeBreak\n"
++               "        ? 2\n"
++               "        : []() -> int {\n"
++               "            ;\n"
++               "            return 5;\n"
++               "          }();",
++               Style);
+ }
+ 
+ TEST_F(FormatTest, UnderstandsDigraphs) {
+-- 
+2.40.1.windows.1

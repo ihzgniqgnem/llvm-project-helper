@@ -1,0 +1,112 @@
+name: Build & test clang-format
+
+on:
+  workflow_dispatch:
+    inputs:
+      llvm_repo:
+        description: "llvm-project repository (owner/repo)"
+        required: true
+        default: "ihzgniqgnem/llvm-project"
+      llvm_ref:
+        description: "Commit SHA / branch / tag to build"
+        required: true
+        default: "7394ab089ce8f804ff4d769aec55fd3c81e5e139"
+      patch_path:
+        description: "Patch file to apply via git am (path relative to this repo, empty = none)"
+        required: false
+        default: "patches/0001-clang-format-Parse-lambdas-as-primary-expressions.patch"
+
+permissions:
+  contents: read
+
+jobs:
+  build-test:
+    name: clang-format build + FormatTests + check-clang-format
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Checkout helper repo (patches)
+        uses: actions/checkout@v4
+        with:
+          path: helper
+
+      - name: Checkout llvm-project
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.llvm_repo }}
+          ref: ${{ inputs.llvm_ref }}
+          path: llvm-project
+          fetch-depth: 1
+
+      - name: Apply patch
+        if: inputs.patch_path != ''
+        run: |
+          set -o pipefail
+          cd llvm-project
+          git config user.name "llvm-project-helper-ci"
+          git config user.email "ci@llvm-project-helper.invalid"
+          git am -3 "../helper/${{ inputs.patch_path }}"
+          {
+            echo "### Patch applied on top of ${{ inputs.llvm_ref }}"
+            echo '```'
+            git log --format='%H %an <%ae> %ad%n%s' -1
+            git show --stat HEAD | sed -n '6,20p'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Install ninja
+        run: sudo apt-get update && sudo apt-get install -y ninja-build
+
+      - name: Configure LLVM/Clang
+        run: |
+          cmake -G Ninja -S llvm-project/llvm -B build \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DLLVM_ENABLE_PROJECTS=clang \
+            -DLLVM_ENABLE_ASSERTIONS=ON \
+            -DLLVM_TARGETS_TO_BUILD= \
+            -DLLVM_INCLUDE_BENCHMARKS=OFF \
+            -DLLVM_INCLUDE_EXAMPLES=OFF \
+            -DLLVM_INCLUDE_DOCS=OFF
+
+      - name: Build FormatTests and clang-format
+        run: |
+          set -o pipefail
+          cmake --build build --target FormatTests clang-format -j "$(nproc)" 2>&1 | tee build-unit.log
+
+      - name: Run FormatTests (unit tests)
+        run: |
+          set -o pipefail
+          BIN=$(find build -type f -name FormatTests -perm -u+x | head -1)
+          echo "FormatTests binary: $BIN"
+          "$BIN" 2>&1 | tee unittest.log
+          {
+            echo "### FormatTests result"
+            echo '```'
+            grep -E "^\[ *(PASSED|FAILED|TOTAL)" unittest.log | tail -8
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Build and run lit tests (check-clang-format)
+        run: |
+          set -o pipefail
+          if cmake --build build --target help 2>/dev/null | grep -q "^check-clang-format:"; then
+            cmake --build build --target check-clang-format
+          else
+            echo "check-clang-format target not found, falling back to llvm-lit"
+            cmake --build build --target llvm-lit FileCheck count not
+            ./build/bin/llvm-lit -v build/tools/clang/test/Format
+          fi
+
+      - name: Job status
+        if: always()
+        run: echo "job status: ${{ job.status }}" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-logs
+          path: |
+            unittest.log
+            build-unit.log
+          if-no-files-found: ignore
