@@ -12,7 +12,7 @@ on:
         required: true
         default: "7394ab089ce8f804ff4d769aec55fd3c81e5e139"
       patch_path:
-        description: "Patch file to apply via git am (path relative to this repo, empty = none)"
+        description: "Patch file to apply via git am (path relative to this repo, 'none' = build the unpatched baseline)"
         required: false
         default: "patches/0001-clang-format-Parse-lambdas-as-primary-expressions.patch"
 
@@ -39,7 +39,7 @@ jobs:
           fetch-depth: 1
 
       - name: Apply patch
-        if: inputs.patch_path != ''
+        if: inputs.patch_path != '' && inputs.patch_path != 'none'
         run: |
           set -o pipefail
           cd llvm-project
@@ -105,7 +105,7 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
           echo "=== Running lit directly on clang/test/Format ==="
-          cmake --build build --target FileCheck count not
+          cmake --build build --target clang FileCheck count not
           python3 llvm-project/llvm/utils/lit/lit.py -sv build/tools/clang/test/Format 2>&1 | tee lit.log
           {
             echo "### lit clang/test/Format result"
